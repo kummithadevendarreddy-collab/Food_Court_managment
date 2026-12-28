@@ -1,4 +1,10 @@
 import os
+import base64
+import hashlib
+import hmac
+import time
+
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import razorpay
 from dotenv import load_dotenv
 from contextlib import asynccontextmanager
@@ -99,6 +105,20 @@ class MenuItemUpdate(BaseModel):
     emoji: str | None = Field(default=None, max_length=10)
     description: str | None = Field(default=None, max_length=250)
     is_available: bool | None = None
+
+class StallCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    type: str = Field(min_length=1, max_length=80)
+    time: str = Field(default="15–20 min", max_length=30)
+    emoji: str = Field(default="🍽️", max_length=10)
+
+
+class StallUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    type: str | None = Field(default=None, min_length=1, max_length=80)
+    time: str | None = Field(default=None, max_length=30)
+    emoji: str | None = Field(default=None, max_length=10)
+    is_active: bool | None = None    
 
 
 # ---------- CHECKOUT AND ORDER MODELS ----------
@@ -285,6 +305,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -293,10 +314,316 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
 def get_db():
     with SessionLocal() as db:
         yield db
+
+# ---------- ADMIN AUTHENTICATION ----------
+
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
+ADMIN_TOKEN_SECRET = os.getenv("ADMIN_TOKEN_SECRET")
+
+security = HTTPBearer(auto_error=False)
+
+
+class AdminLogin(BaseModel):
+    username: str = Field(min_length=1, max_length=100)
+    password: str = Field(min_length=1, max_length=200)
+
+
+def create_admin_token(username: str) -> str:
+    expires_at = int(time.time()) + 8 * 60 * 60
+    payload = f"{username}|{expires_at}".encode()
+    encoded = base64.urlsafe_b64encode(payload).decode().rstrip("=")
+
+    signature = hmac.new(
+        ADMIN_TOKEN_SECRET.encode(),
+        encoded.encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+    return f"{encoded}.{signature}"
+
+
+def require_admin(
+    credentials: HTTPAuthorizationCredentials | None = Depends(security),
+):
+    if not ADMIN_TOKEN_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="Admin authentication is not configured.",
+        )
+
+    if credentials is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Please log in as admin.",
+        )
+
+    try:
+        encoded, supplied_signature = credentials.credentials.split(".", 1)
+
+        expected_signature = hmac.new(
+            ADMIN_TOKEN_SECRET.encode(),
+            encoded.encode(),
+            hashlib.sha256,
+        ).hexdigest()
+
+        if not hmac.compare_digest(
+            supplied_signature, expected_signature
+        ):
+            raise ValueError("Invalid token signature")
+
+        payload = base64.urlsafe_b64decode(
+            encoded + "=" * (-len(encoded) % 4)
+        ).decode()
+
+        username, expires_at = payload.rsplit("|", 1)
+
+        if int(expires_at) <= int(time.time()):
+            raise ValueError("Token expired")
+
+        if not ADMIN_USERNAME or username != ADMIN_USERNAME:
+            raise ValueError("Invalid admin")
+
+        return username
+
+    except (ValueError, TypeError, UnicodeDecodeError):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired admin token.",
+        )
+
+
+@app.post("/api/admin/login")
+def admin_login(data: AdminLogin):
+    if not ADMIN_USERNAME or not ADMIN_PASSWORD or not ADMIN_TOKEN_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="Admin credentials are not configured.",
+        )
+
+    valid_username = hmac.compare_digest(
+        data.username, ADMIN_USERNAME
+    )
+    valid_password = hmac.compare_digest(
+        data.password, ADMIN_PASSWORD
+    )
+
+    if not (valid_username and valid_password):
+        raise HTTPException(
+            status_code=401,
+            detail="Incorrect username or password.",
+        )
+
+    return {
+        "access_token": create_admin_token(ADMIN_USERNAME),
+        "token_type": "bearer",
+        "expires_in": 28800,
+    }
+
+# ---------- ADMIN STALL MANAGEMENT ----------
+
+def serialize_admin_stall(stall: Stall):
+    return {
+        "id": stall.id,
+        "name": stall.name,
+        "type": stall.type,
+        "rating": stall.rating,
+        "time": stall.time,
+        "emoji": stall.emoji,
+        "isActive": stall.is_active,
+    }
+
+
+@app.get("/api/admin/stalls")
+def admin_get_stalls(
+    db: Session = Depends(get_db),
+    admin: str = Depends(require_admin),
+):
+    stalls = db.scalars(
+        select(Stall).order_by(Stall.id)
+    ).all()
+
+    return [serialize_admin_stall(stall) for stall in stalls]
+
+
+@app.post("/api/admin/stalls", status_code=201)
+def admin_create_stall(
+    data: StallCreate,
+    db: Session = Depends(get_db),
+    admin: str = Depends(require_admin),
+):
+    name = data.name.strip()
+    stall_type = data.type.strip()
+
+    if not name or not stall_type:
+        raise HTTPException(
+            status_code=422,
+            detail="Stall name and type cannot be empty.",
+        )
+
+    existing = db.scalar(
+        select(Stall).where(Stall.name == name)
+    )
+
+    if existing:
+        raise HTTPException(
+            status_code=409,
+            detail="A stall with this name already exists.",
+        )
+
+    stall = Stall(
+        name=name,
+        type=stall_type,
+        time=data.time.strip(),
+        emoji=data.emoji,
+        is_active=True,
+    )
+
+    db.add(stall)
+    db.commit()
+    db.refresh(stall)
+
+    return serialize_admin_stall(stall)
+
+
+@app.patch("/api/admin/stalls/{stall_id}")
+def admin_update_stall(
+    stall_id: int,
+    data: StallUpdate,
+    db: Session = Depends(get_db),
+    admin: str = Depends(require_admin),
+):
+    stall = db.get(Stall, stall_id)
+
+    if stall is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Stall not found.",
+        )
+
+    updates = data.model_dump(exclude_unset=True)
+
+    if "name" in updates and updates["name"] is not None:
+        name = updates["name"].strip()
+
+        if not name:
+            raise HTTPException(
+                status_code=422,
+                detail="Stall name cannot be empty.",
+            )
+
+        duplicate = db.scalar(
+            select(Stall).where(
+                Stall.name == name,
+                Stall.id != stall_id,
+            )
+        )
+
+        if duplicate:
+            raise HTTPException(
+                status_code=409,
+                detail="A stall with this name already exists.",
+            )
+
+        updates["name"] = name
+
+    if "type" in updates and updates["type"] is not None:
+        updates["type"] = updates["type"].strip()
+
+        if not updates["type"]:
+            raise HTTPException(
+                status_code=422,
+                detail="Stall type cannot be empty.",
+            )
+
+    if "time" in updates and updates["time"] is not None:
+        updates["time"] = updates["time"].strip()
+
+    for field, value in updates.items():
+        setattr(stall, field, value)
+
+    db.commit()
+    db.refresh(stall)
+
+    return serialize_admin_stall(stall)
+
+@app.get("/api/admin/menu")
+def admin_get_menu(
+    db: Session = Depends(get_db),
+    admin: str = Depends(require_admin),
+):
+    items = db.scalars(
+        select(MenuItem).order_by(MenuItem.id)
+    ).all()
+
+    return [serialize_menu_item(item) for item in items]
+
+
+@app.post("/api/admin/menu", status_code=201)
+def admin_create_menu_item(
+    data: MenuItemCreate,
+    db: Session = Depends(get_db),
+    admin: str = Depends(require_admin),
+):
+    stall = db.get(Stall, data.stall_id)
+
+    if stall is None:
+        raise HTTPException(status_code=404, detail="Stall not found")
+
+    if not stall.is_active:
+        raise HTTPException(status_code=400, detail="Stall is inactive")
+
+    item = MenuItem(
+        name=data.name.strip(),
+        stall_id=data.stall_id,
+        category=data.category.strip(),
+        price=data.price,
+        emoji=data.emoji,
+        description=data.description.strip(),
+        is_available=data.is_available,
+    )
+
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+
+    return serialize_menu_item(item)
+
+
+@app.patch("/api/admin/menu/{item_id}")
+def admin_update_menu_item(
+    item_id: int,
+    data: MenuItemUpdate,
+    db: Session = Depends(get_db),
+    admin: str = Depends(require_admin),
+):
+    item = db.get(MenuItem, item_id)
+
+    if item is None:
+        raise HTTPException(status_code=404, detail="Menu item not found")
+
+    updates = data.model_dump(exclude_unset=True)
+
+    for field, value in updates.items():
+        if field in ("name", "category", "description") and value is not None:
+            value = value.strip()
+
+            if not value:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"{field} cannot be empty",
+                )
+
+        setattr(item, field, value)
+
+    db.commit()
+    db.refresh(item)
+
+    return serialize_menu_item(item)
+     
 
 
 # ---------- API ENDPOINTS ----------
@@ -342,10 +669,7 @@ def get_menu(
     query = (
         select(MenuItem)
         .join(Stall)
-        .where(
-            MenuItem.is_available.is_(True),
-            Stall.is_active.is_(True),
-        )
+        .where(Stall.is_active.is_(True))
     )
 
     if stall_id is not None:
@@ -368,6 +692,7 @@ def get_menu(
             "price": item.price,
             "emoji": item.emoji,
             "description": item.description,
+            "isAvailable": item.is_available,
         }
         for item in items
     ]
@@ -403,6 +728,7 @@ def serialize_menu_item(item: MenuItem):
         "description": item.description,
         "isAvailable": item.is_available,
     }
+   
 
 
 @app.get("/api/admin/menu")
@@ -474,6 +800,44 @@ def admin_update_menu_item(
 
     return serialize_menu_item(item)
 
+
+@app.delete("/api/admin/menu/{item_id}")
+def admin_delete_menu_item(
+    item_id: int,
+    db: Session = Depends(get_db),
+    admin: str = Depends(require_admin),
+):
+    item = db.get(MenuItem, item_id)
+
+    if item is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Menu item not found",
+        )
+
+    # Preserve menu items referenced by customer order history.
+    existing_order = db.scalar(
+        select(OrderItem).where(
+            OrderItem.menu_item_id == item_id
+        ).limit(1)
+    )
+
+    if existing_order is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This dish has existing orders. "
+                "Disable its availability instead of deleting it."
+            ),
+        )
+
+    db.delete(item)
+    db.commit()
+
+    return {
+        "message": f"{item.name} deleted successfully",
+        "id": item_id,
+    }
 
 
 # ---------- CUSTOMER CHECKOUT API ----------
@@ -668,3 +1032,100 @@ def create_checkout(
     except Exception:
         db.rollback()
         raise
+
+# ---------- ADMIN ORDER MANAGEMENT ----------
+
+class OrderStatusUpdate(BaseModel):
+    status: str = Field(
+        pattern="^(pending|preparing|ready|completed|cancelled)$"
+    )
+
+
+@app.get("/api/admin/orders")
+def admin_get_orders(
+    db: Session = Depends(get_db),
+    admin: str = Depends(require_admin),
+):
+    orders = db.scalars(
+        select(Order).order_by(Order.id.desc())
+    ).all()
+
+    result = []
+
+    for order in orders:
+        checkout = db.get(Checkout, order.checkout_id)
+        stall = db.get(Stall, order.stall_id)
+
+        if checkout is None:
+            continue
+
+        items = db.scalars(
+            select(OrderItem).where(OrderItem.order_id == order.id)
+        ).all()
+
+        result.append({
+            "order_id": order.id,
+            "checkout_id": checkout.id,
+            "customer_name": checkout.customer_name,
+            "table_number": checkout.table_number,
+            "stall_id": order.stall_id,
+            "stall_name": stall.name if stall else "Unknown stall",
+            "items": [
+                {
+                    "name": item.item_name,
+                    "quantity": item.quantity,
+                    "unit_price": item.unit_price,
+                    "line_total": item.line_total,
+                }
+                for item in items
+            ],
+            "subtotal": order.subtotal,
+            "total_amount": checkout.total_amount,
+            "payment_method": checkout.payment_method,
+            "payment_status": checkout.payment_status,
+            "status": order.status,
+            "created_at": checkout.created_at,
+        })
+
+    return result
+
+
+@app.patch("/api/admin/orders/{order_id}")
+def admin_update_order_status(
+    order_id: int,
+    data: OrderStatusUpdate,
+    db: Session = Depends(get_db),
+    admin: str = Depends(require_admin),
+):
+    order = db.get(Order, order_id)
+
+    if order is None:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    checkout = db.get(Checkout, order.checkout_id)
+
+    if checkout is None:
+        raise HTTPException(status_code=404, detail="Checkout not found")
+
+    # Never allow unpaid online orders to enter food preparation.
+    if data.status in ("preparing", "ready", "completed"):
+        if (
+            checkout.payment_method == "online"
+            and checkout.payment_status != "paid"
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Online payment must be verified before processing this order.",
+            )
+
+    order.status = data.status
+    db.commit()
+    db.refresh(order)
+
+    return {
+        "message": "Order status updated successfully",
+        "order_id": order.id,
+        "status": order.status,
+    }
+
+

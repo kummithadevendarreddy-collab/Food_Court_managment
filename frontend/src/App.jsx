@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import "./App.css";
 import Admin from "./Admin";
 
-const API_BASE = "http://127.0.0.1:8000";
+const API_BASE = "";
 
 const categories = [
   "All",
@@ -35,12 +35,12 @@ const [checkoutError, setCheckoutError] = useState("");
 const [checkoutResult, setCheckoutResult] = useState(null);
 const [pendingOnlineCheckout, setPendingOnlineCheckout] = useState(null);
 
+
 useEffect(() => {
+  let cancelled = false;
+
   async function loadFoodCourt() {
     try {
-      setLoading(true);
-      setError("");
-
       const [stallsResponse, menuResponse] = await Promise.all([
         fetch(`${API_BASE}/api/stalls`),
         fetch(`${API_BASE}/api/menu`),
@@ -49,21 +49,36 @@ useEffect(() => {
       if (!stallsResponse.ok || !menuResponse.ok) {
         throw new Error("Unable to load stalls or menu.");
       }
+
       const [stallsData, foodsData] = await Promise.all([
         stallsResponse.json(),
         menuResponse.json(),
       ]);
 
-      setStalls(stallsData);
-      setFoods(foodsData);
+      if (!cancelled) {
+        setStalls(stallsData);
+        setFoods(foodsData);
+        setError("");
+      }
     } catch (err) {
-      setError(err.message || "Could not connect to the backend.");
+      if (!cancelled) {
+        setError(err.message || "Could not connect to the backend.");
+      }
     } finally {
-      setLoading(false);
+      if (!cancelled) {
+        setLoading(false);
+      }
     }
   }
 
   loadFoodCourt();
+
+  const intervalId = setInterval(loadFoodCourt, 10000);
+
+  return () => {
+    cancelled = true;
+    clearInterval(intervalId);
+  };
 }, []);
 
 const filteredFoods = useMemo(
@@ -77,19 +92,33 @@ const filteredFoods = useMemo(
 return matchesCategory && matchesStall && matchesSearch;}),[foods, category, stallFilter, search]);
 const cartCount = cart.reduce((sum, item) => sum + item.quantity,0);
 const subtotal = cart.reduce((sum, item) => sum + item.price * item.quantity,0);
+const unavailableCartItems = cart.filter((item) => {
+  const currentFood = foods.find((food) => food.id === item.id);
+  return !currentFood || currentFood.isAvailable === false;
+});
+
+const hasUnavailableItems = unavailableCartItems.length > 0;
 
 
-  function addToCart(food) {
-    setCart((current) => {
-      const existing = current.find((item) => item.id === food.id);
-      if (existing) {
-        return current.map((item) =>
-          item.id === food.id ? { ...item, quantity: item.quantity + 1 } : item
-        );
-      }
-      return [...current, { ...food, quantity: 1 }];
-    });
-  }
+  
+function addToCart(food) {
+  if (food.isAvailable === false) return;
+
+  setCart((current) => {
+    const existing = current.find((item) => item.id === food.id);
+
+    if (existing) {
+      return current.map((item) =>
+        item.id === food.id
+          ? { ...item, quantity: item.quantity + 1 }
+          : item
+      );
+    }
+
+    return [...current, { ...food, quantity: 1 }];
+  });
+}
+
 
   function changeQuantity(id, amount) {
     setCart((current) => current
@@ -406,9 +435,13 @@ async function submitCheckout(event) {
                     <h3>{food.name}</h3>
                     <p>{food.description}</p>
                     <div className="food-footer">
-                      <strong>₹{food.price}</strong>
-                      {getCartQuantity(food.id) === 0 ? (
+                      {food.isAvailable === false ? (
+                        <span className="unavailable-message" role="status">
+                          Currently unavailable
+                        </span>
+                      ) : getCartQuantity(food.id) === 0 ? (
                         <button
+                          type="button"
                           className="add-button"
                           onClick={() => addToCart(food)}
                         >
@@ -429,13 +462,15 @@ async function submitCheckout(event) {
                           <button
                             type="button"
                             aria-label={`Add one ${food.name}`}
-                            onClick={() => changeQuantity(food.id, 1)}
+                            onClick={() => addToCart(food)}
                           >
                             +
                           </button>
                         </div>
                       )}
+                      <strong className="food-price">₹{food.price}</strong>
                     </div>
+
                   </div>
                 </article>
               );
@@ -484,11 +519,16 @@ async function submitCheckout(event) {
                       <span className="cart-item-emoji">{item.emoji}</span>
                       <div className="cart-item-info">
                         <strong>{item.name}</strong>
+                        {foods.find((food) => food.id === item.id)?.isAvailable === false && (
+                          <p className="unavailable-message" role="alert">
+                            Currently unavailable. Remove this item to continue.
+                          </p>
+                        )}
                         <small>₹{item.price} each</small>
                         <div className="quantity-control">
-                          <button onClick={() => changeQuantity(item.id, -1)}>−</button>
+                          <button type="button" onClick={() => changeQuantity(item.id, -1)}>−</button>
                           <span>{item.quantity}</span>
-                          <button onClick={() => changeQuantity(item.id, 1)}>+</button>
+                          <button type="button" onClick={() => changeQuantity(item.id, 1)}>+</button>
                         </div>
                       </div>
                       <strong>₹{item.price * item.quantity}</strong>
@@ -498,16 +538,23 @@ async function submitCheckout(event) {
                 <div className="cart-summary">
                   <div><span>Subtotal</span><strong>₹{subtotal}</strong></div>
                   <small>Taxes and applicable fees will be calculated at checkout.</small>
-                  <button
-                    className="checkout-button"
-                    onClick={() => {
-                      setCartOpen(false);
-                      setCheckoutError("");
-                      setCheckoutOpen(true);
-                    }}
-                  >
-                    Proceed to checkout · ₹{subtotal}
-                  </button>
+                  {hasUnavailableItems && (
+                    <p className="unavailable-message" role="alert">
+                      Some items are no longer available. Remove them from your cart
+                      before proceeding to checkout.
+                    </p>
+                  )}
+                  
+                    <button
+                      className="checkout-button"
+                      disabled={cart.length === 0 || hasUnavailableItems}
+                      onClick={() => {
+                        if (hasUnavailableItems) return;
+                        setCartOpen(false);
+                        setCheckoutError("");
+                        setCheckoutOpen(true);
+                      }}
+                    >Proceed to checkout · ₹{subtotal} </button>
                 </div>
               </>
             )}
@@ -636,7 +683,14 @@ async function submitCheckout(event) {
                 </fieldset>
 
                 {checkoutError && <div className="checkout-error" role="alert">{checkoutError}</div>}
-                <button className="checkout-button" type="submit" disabled={checkoutLoading || cart.length === 0}>
+                {hasUnavailableItems && (
+                  <div className="checkout-error" role="alert">
+                    {unavailableCartItems.map((item) => item.name).join(", ")}
+                    {" "}is no longer available. Please return to your cart and remove
+                    the unavailable item(s).
+                  </div>
+                )}
+                <button className="checkout-button" type="submit" disabled={checkoutLoading || cart.length === 0 || hasUnavailableItems}>
                   {checkoutLoading ? "Placing order..." : `Place order · ₹${subtotal}`}
                 </button>
                 <p className="checkout-legal">Your order will be sent to the relevant stalls. Payment remains pending until confirmed.</p>

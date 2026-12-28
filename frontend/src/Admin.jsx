@@ -2,7 +2,7 @@
 import { useEffect, useState } from "react";
 import "./Admin.css";
 
-const API = "http://127.0.0.1:8000";
+const API = "";
 
 const emptyForm = {
   name: "",
@@ -25,19 +25,78 @@ function Admin({ onBack }) {
   const [message, setMessage] = useState("");
   const [editingId, setEditingId] = useState(null);
   const [editForm, setEditForm] = useState({});
+  const [token, setToken] = useState("");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [loginLoading, setLoginLoading] = useState(false);
+  const [orders, setOrders] = useState([]);
+  const [ordersLoading, setOrdersLoading] = useState(false);
 
+  const emptyStallForm = {
+    name: "",
+    type: "",
+    time: "15–20 min",
+    emoji: "🍽️",
+  };
+  const [stallForm, setStallForm] = useState(emptyStallForm);
+  const [stallEditingId, setStallEditingId] = useState(null);
+  const [stallEditForm, setStallEditForm] = useState({});
+  const [stallSaving, setStallSaving] = useState(false);
+
+  async function handleLogin(event) {
+    event.preventDefault();
+    setError("");
+    setLoginLoading(true);
+
+    try {
+        const response = await fetch(`${API}/api/admin/login`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ username, password }),
+        });
+
+        const data = await response.json();
+
+        if (!response.ok) {
+        throw new Error(data.detail || "Login failed.");
+        }
+
+        setToken(data.access_token);
+        setPassword("");
+        setMessage("Login successful.");
+    } catch (err) {
+        setError(err.message || "Could not log in.");
+    } finally {
+        setLoginLoading(false);
+    }
+    }
+
+  
   async function loadData() {
     setLoading(true);
     setError("");
 
     try {
       const [stallResponse, menuResponse] = await Promise.all([
-        fetch(`${API}/api/stalls`),
-        fetch(`${API}/api/admin/menu`),
+        fetch(`${API}/api/admin/stalls`, {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }),
+        fetch(`${API}/api/admin/menu`, {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }),
       ]);
 
       if (!stallResponse.ok || !menuResponse.ok) {
-        throw new Error("Unable to load stalls or menu items.");
+        const data = await menuResponse.json().catch(() => ({}));
+        throw new Error( 
+          data.detail || "Unable to load stalls or menu items."
+        );
       }
 
       const [stallData, menuData] = await Promise.all([
@@ -47,6 +106,7 @@ function Admin({ onBack }) {
 
       setStalls(stallData);
       setItems(menuData);
+
       setForm((current) => ({
         ...current,
         stall_id: current.stall_id || String(stallData[0]?.id ?? ""),
@@ -58,9 +118,13 @@ function Admin({ onBack }) {
     }
   }
 
+
   useEffect(() => {
-    loadData();
-  }, []);
+    if (token) {
+        loadData();
+        loadOrders(token);
+    }
+  }, [token]);
 
   async function addItem(event) {
     event.preventDefault();
@@ -71,7 +135,7 @@ function Admin({ onBack }) {
     try {
       const response = await fetch(`${API}/api/admin/menu`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json" ,Authorization: `Bearer ${token}`,},
         body: JSON.stringify({
           ...form,
           name: form.name.trim(),
@@ -100,6 +164,139 @@ function Admin({ onBack }) {
       setSaving(false);
     }
   }
+  async function loadOrders(authToken = token) {
+    setOrdersLoading(true);
+
+    try {
+        const response = await fetch(`${API}/api/admin/orders`, {
+          headers: {
+            Authorization: `Bearer ${authToken}`,
+          },
+        });
+
+        const data = await response.json();
+
+        if (!response.ok) {
+          throw new Error(data.detail || "Could not load orders.");
+        }
+
+        setOrders(data);
+     } catch (err) {
+        setError(err.message || "Could not load customer orders.");
+     } finally {
+        setOrdersLoading(false);
+     }
+    }
+
+  async function addStall(event) {
+    event.preventDefault();
+    setStallSaving(true);
+    setError("");
+    setMessage("");
+
+    try {
+      const response = await fetch(`${API}/api/admin/stalls`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          name: stallForm.name.trim(),
+          type: stallForm.type.trim(),
+          time: stallForm.time.trim(),
+          emoji: stallForm.emoji.trim(),
+        }),
+      });
+
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.detail || "Could not create the stall.");
+      }
+
+      setMessage(`${data.name} was added successfully.`);
+      setStallForm(emptyStallForm);
+      await loadData();
+    } catch (err) {
+      setError(err.message || "Could not create the stall.");
+    } finally {
+      setStallSaving(false);
+    }
+  }
+
+  function startEditingStall(stall) {
+    setStallEditingId(stall.id);
+    setStallEditForm({
+      name: stall.name,
+      type: stall.type,
+      time: stall.time,
+      emoji: stall.emoji,
+    });
+    setError("");
+    setMessage("");
+  }
+
+  async function saveStall(stallId) {
+    setStallSaving(true);
+    setError("");
+    setMessage("");
+
+    try {
+      const response = await fetch(`${API}/api/admin/stalls/${stallId}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          name: stallEditForm.name.trim(),
+          type: stallEditForm.type.trim(),
+          time: stallEditForm.time.trim(),
+          emoji: stallEditForm.emoji.trim(),
+        }),
+      });
+
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.detail || "Could not update the stall.");
+      }
+
+      setStallEditingId(null);
+      setMessage(`${data.name} was updated successfully.`);
+      await loadData();
+    } catch (err) {
+      setError(err.message || "Could not update the stall.");
+    } finally {
+      setStallSaving(false);
+    }
+  }
+
+  async function toggleStall(stall) {
+    const nextActive = !stall.isActive;
+    setError("");
+    setMessage("");
+
+    try {
+      const response = await fetch(`${API}/api/admin/stalls/${stall.id}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ is_active: nextActive }),
+      });
+
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.detail || "Could not change stall status.");
+      }
+
+      setMessage(`${data.name} is now ${nextActive ? "open" : "closed"}.`);
+      await loadData();
+    } catch (err) {
+      setError(err.message || "Could not change stall status.");
+    }
+  }
 
   function startEditing(item) {
     setEditingId(item.id);
@@ -122,7 +319,7 @@ function Admin({ onBack }) {
     try {
       const response = await fetch(`${API}/api/admin/menu/${itemId}`, {
         method: "PATCH",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, },
         body: JSON.stringify({
           ...editForm,
           name: editForm.name.trim(),
@@ -155,7 +352,7 @@ function Admin({ onBack }) {
     try {
       const response = await fetch(`${API}/api/admin/menu/${item.id}`, {
         method: "PATCH",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, },
         body: JSON.stringify({ is_available: !item.isAvailable }),
       });
 
@@ -172,6 +369,41 @@ function Admin({ onBack }) {
     }
   }
 
+  async function deleteItem(item) {
+    const confirmed = window.confirm(
+      `Delete "${item.name}" permanently?`
+    );
+
+    if (!confirmed) return;
+
+    setError("");
+    setMessage("");
+
+    try {
+      const response = await fetch(
+        `${API}/api/admin/menu/${item.id}`,
+        {
+          method: "DELETE",
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.detail || "Could not delete the dish.");
+      }
+
+      setMessage(data.message || `${item.name} deleted successfully.`);
+      await loadData();
+    } catch (err) {
+      setError(err.message || "Could not delete the dish.");
+    }
+  }
+
+
   const visibleItems = items.filter((item) => {
     const matchesSearch =
       `${item.name} ${item.category} ${item.description}`
@@ -185,6 +417,60 @@ function Admin({ onBack }) {
   });
 
   const availableCount = items.filter((item) => item.isAvailable).length;
+
+  if (!token) {
+    return (
+        <div className="admin-page">
+        <main className="admin-main">
+            <section className="admin-card">
+            <h1>FoodieHub Admin Login</h1>
+            <p>Sign in to manage the menu and customer orders.</p>
+
+            {error && (
+                <div className="admin-alert admin-alert-error">
+                {error}
+                </div>
+            )}
+
+            <form className="admin-form" onSubmit={handleLogin}>
+                <label>
+                Username
+                <input
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    autoComplete="username"
+                    required
+                />
+                </label>
+
+                <label>
+                Password
+                <input
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    autoComplete="current-password"
+                    required
+                />
+                </label>
+
+                <button
+                className="admin-primary-button"
+                type="submit"
+                disabled={loginLoading}
+                >
+                {loginLoading ? "Signing in..." : "Login"}
+                </button>
+
+                <button type="button" onClick={onBack}>
+                Back to customer website
+                </button>
+            </form>
+            </section>
+        </main>
+        </div>
+    );
+  }
 
   return (
     <div className="admin-page">
@@ -228,8 +514,267 @@ function Admin({ onBack }) {
           </div>
         </div>
 
+        <section className="admin-card">
+          <div className="admin-section-heading">
+            <div>
+              <h2>Stall management</h2>
+              <p>Add stalls, update their details, and control whether customers can order from them.</p>
+            </div>
+          </div>
+
+          <form className="admin-form" onSubmit={addStall}>
+            <label>
+              Stall name
+              <input
+                required
+                maxLength={100}
+                value={stallForm.name}
+                onChange={(e) => setStallForm({ ...stallForm, name: e.target.value })}
+                placeholder="e.g. Tiffin Center"
+              />
+            </label>
+
+            <label>
+              Stall type
+              <input
+                required
+                maxLength={80}
+                value={stallForm.type}
+                onChange={(e) => setStallForm({ ...stallForm, type: e.target.value })}
+                placeholder="e.g. South Indian"
+              />
+            </label>
+
+            <label>
+              Preparation time
+              <input
+                maxLength={30}
+                value={stallForm.time}
+                onChange={(e) => setStallForm({ ...stallForm, time: e.target.value })}
+                placeholder="15–20 min"
+              />
+            </label>
+
+            <label>
+              Emoji
+              <input
+                maxLength={10}
+                value={stallForm.emoji}
+                onChange={(e) => setStallForm({ ...stallForm, emoji: e.target.value })}
+              />
+            </label>
+
+            <button className="admin-primary-button" type="submit" disabled={stallSaving}>
+              {stallSaving ? "Saving..." : "+ Add stall"}
+            </button>
+          </form>
+
+          <div className="admin-table-wrap">
+            <table className="admin-table">
+              <thead>
+                <tr>
+                  <th>Stall</th>
+                  <th>Type</th>
+                  <th>Preparation time</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {stalls.map((stall) => {
+                  const editingStall = stallEditingId === stall.id;
+                  return (
+                    <tr key={stall.id}>
+                      <td>
+                        {editingStall ? (
+                          <input
+                            aria-label="Stall name"
+                            value={stallEditForm.name}
+                            onChange={(e) => setStallEditForm({ ...stallEditForm, name: e.target.value })}
+                          />
+                        ) : (
+                          <strong>{stall.emoji} {stall.name}</strong>
+                        )}
+                      </td>
+                      <td>
+                        {editingStall ? (
+                          <input
+                            aria-label="Stall type"
+                            value={stallEditForm.type}
+                            onChange={(e) => setStallEditForm({ ...stallEditForm, type: e.target.value })}
+                          />
+                        ) : stall.type}
+                      </td>
+                      <td>
+                        {editingStall ? (
+                          <input
+                            aria-label="Preparation time"
+                            value={stallEditForm.time}
+                            onChange={(e) => setStallEditForm({ ...stallEditForm, time: e.target.value })}
+                          />
+                        ) : stall.time}
+                      </td>
+                      <td>
+                        <span className={`admin-status ${stall.isActive ? "is-available" : "is-unavailable"}`}>
+                          {stall.isActive ? "Open" : "Closed"}
+                        </span>
+                      </td>
+                      <td>
+                        <div className="admin-actions">
+                          {editingStall ? (
+                            <>
+                              <button type="button" disabled={stallSaving} onClick={() => saveStall(stall.id)}>Save</button>
+                              <button type="button" disabled={stallSaving} onClick={() => setStallEditingId(null)}>Cancel</button>
+                            </>
+                          ) : (
+                            <>
+                              <button type="button" onClick={() => startEditingStall(stall)}>Edit</button>
+                              <button type="button" onClick={() => toggleStall(stall)}>
+                                {stall.isActive ? "Close stall" : "Reopen stall"}
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {stalls.length === 0 && (
+                  <tr>
+                    <td colSpan="5">No stalls found.</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
         {error && <div className="admin-alert admin-alert-error">{error}</div>}
         {message && <div className="admin-alert admin-alert-success">{message}</div>}
+
+        <section className="admin-card">
+            <div className="admin-section-heading">
+                <div>
+                <h2>Customer Orders</h2>
+                <p>View incoming orders and update their progress.</p>
+                </div>
+
+                <button
+                className="admin-refresh"
+                onClick={() => loadOrders()}
+                disabled={ordersLoading}
+                >
+                {ordersLoading ? "Loading..." : "Refresh Orders"}
+                </button>
+            </div>
+
+            {ordersLoading ? (
+                <p className="admin-empty">Loading orders...</p>
+            ) : orders.length === 0 ? (
+                <p className="admin-empty">No customer orders yet.</p>
+            ) : (
+                <div className="admin-table-wrap">
+                <table className="admin-table">
+                    <thead>
+                    <tr>
+                        <th>Order</th>
+                        <th>Customer</th>
+                        <th>Items</th>
+                        <th>Stall</th>
+                        <th>Total</th>
+                        <th>Payment</th>
+                        <th>Status</th>
+                        <th>Update</th>
+                    </tr>
+                    </thead>
+
+                    <tbody>
+                    {orders.map((order) => (
+                        <tr key={order.order_id}>
+                        <td>#{order.order_id}</td>
+                        <td>
+                            {order.customer_name}
+                            <br />
+                            <small>Table: {order.table_number || "N/A"}</small>
+                            <br />
+                            <small>
+                            {new Date(order.created_at).toLocaleString()}
+                            </small>
+                        </td>
+                        <td>
+                            {order.items.map((item, index) => (
+                            <div key={`${order.order_id}-${index}`}>
+                                {item.name} × {item.quantity}
+                            </div>
+                            ))}
+                        </td>
+                        <td>{order.stall_name}</td>
+                        <td>₹{order.subtotal}</td>
+                        <td>
+                            {order.payment_method}
+                            <br />
+                            {order.payment_status}
+                        </td>
+                        <td>{order.status.replaceAll("_", " ")}</td>
+                        <td>
+                            <select
+                            value={order.status}
+                            onChange={async (event) => {
+                                const newStatus = event.target.value;
+                                setError("");
+                                setMessage("");
+
+                                try {
+                                const response = await fetch(
+                                    `${API}/api/admin/orders/${order.order_id}`,
+                                    {
+                                    method: "PATCH",
+                                    headers: {
+                                        "Content-Type": "application/json",
+                                        Authorization: `Bearer ${token}`,
+                                    },
+                                    body: JSON.stringify({ status: newStatus }),
+                                    }
+                                );
+
+                                const data = await response.json();
+
+                                if (!response.ok) {
+                                    throw new Error(
+                                    data.detail || "Could not update order."
+                                    );
+                                }
+
+                                setMessage(
+                                    `Order #${order.order_id} updated successfully.`
+                                );
+
+                                await loadOrders();
+                                } catch (err) {
+                                setError(err.message || "Could not update order.");
+                                }
+                            }}
+                            >
+                            {[
+                                "pending",
+                                "preparing",
+                                "ready",
+                                "completed",
+                                "cancelled",
+                            ].map((status) => (
+                                <option key={status} value={status}>
+                                {status.replaceAll("_", " ")}
+                                </option>
+                            ))}
+                            </select>
+                        </td>
+                        </tr>
+                    ))}
+                    </tbody>
+                </table>
+                </div>
+            )}
+            </section>
 
         <section className="admin-card">
           <div className="admin-section-heading">
@@ -423,19 +968,18 @@ function Admin({ onBack }) {
                         <td>
                           <div className="admin-actions">
                             {editing ? (
-                              <>
-                                <button disabled={saving} onClick={() => saveItem(item.id)}>Save</button>
-                                <button disabled={saving} onClick={() => setEditingId(null)}>Cancel</button>
-                              </>
+                                <>
+                                <button type="button" disabled={saving} onClick={() => saveItem(item.id)}>Save</button>
+                                <button type="button" disabled={saving} onClick={() => setEditingId(null)}>Cancel</button>
+                                </>
                             ) : (
-                              <>
-                                <button onClick={() => startEditing(item)}>Edit</button>
-                                <button onClick={() => toggleAvailability(item)}>
-                                  {item.isAvailable ? "Disable" : "Enable"}
-                                </button>
-                              </>
+                                <>
+                                <button type="button" onClick={() => startEditing(item)}> Edit </button>
+                                <button type="button" onClick={() => toggleAvailability(item)}> {item.isAvailable ? "Disable" : "Enable"}</button>
+                                <button type="button" onClick={() => deleteItem(item)}> Delete </button>
+                                </>
                             )}
-                          </div>
+                            </div>
                         </td>
                       </tr>
                     );
